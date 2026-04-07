@@ -132,7 +132,7 @@ class User(Base):
         "LoginAudit", back_populates="user"
     )
     business_profile: Mapped["BusinessProfile | None"] = relationship(
-        "BusinessProfile", back_populates="user", uselist=False
+        "BusinessProfile", foreign_keys="[BusinessProfile.user_id]", back_populates="user", uselist=False
     )
     fingerprint_scans: Mapped[list["FingerprintScan"]] = relationship(
         "FingerprintScan", back_populates="user"

@@ -11,6 +11,8 @@ Responsibilities:
     - Password is Bcrypt-hashed (cost=12) — never plaintext (Rule 1)
 """
 import logging
+import secrets
+import time
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
@@ -28,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import settings
+from app.core.exceptions import EasyPayException
 from app.schemas.base import error_response, success_response
 
 logging.basicConfig(
@@ -169,6 +172,35 @@ app.add_middleware(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Middleware — X-Request-ID + X-Process-Time
+# Generates a unique request identifier and measures handler latency.
+# Both values are injected as response headers for observability.
+# ─────────────────────────────────────────────────────────────────────────────
+@app.middleware("http")
+async def _request_context_middleware(request: Request, call_next):
+    request_id = f"req_{secrets.token_hex(4)}"
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Process-Time"] = f"{elapsed_ms:.2f}ms"
+    return response
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Middleware — Security Headers
+# Injects OWASP-recommended headers on every response.
+# ─────────────────────────────────────────────────────────────────────────────
+@app.middleware("http")
+async def _security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Global exception handlers — all errors return the v3.0 envelope (Rule 10)
 # ─────────────────────────────────────────────────────────────────────────────
 @app.exception_handler(RateLimitExceeded)
@@ -182,10 +214,27 @@ async def _rate_limit_handler(request: Request, exc: RateLimitExceeded) -> JSONR
     )
 
 
+@app.exception_handler(EasyPayException)
+async def _easypay_exception_handler(
+    request: Request, exc: EasyPayException
+) -> JSONResponse:
+    """Convert domain exceptions to the v3.0 error envelope (Rule 10)."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=error_response(exc.error_code, exc.detail),
+    )
+
+
 @app.exception_handler(StarletteHTTPException)
 async def _http_exception_handler(
     request: Request, exc: StarletteHTTPException
 ) -> JSONResponse:
+    # If detail is already our structured error envelope (raised by dependencies
+    # or route handlers via HTTPException(detail=_err(...))), pass it through
+    # unchanged to avoid double-wrapping.
+    if isinstance(exc.detail, dict) and exc.detail.get("success") is False:
+        return JSONResponse(status_code=exc.status_code, content=exc.detail)
+
     # Map common HTTP status codes to standardised error codes
     _code_map: dict[int, str] = {
         400: "BAD_REQUEST",
