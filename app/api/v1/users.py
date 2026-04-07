@@ -16,8 +16,9 @@ from app.core.dependencies import get_current_user, get_db
 from app.models.database import User
 from app.schemas.auth import FCMTokenRequest
 from app.schemas.base import success_response
+from app.schemas.transactions import DailyLimitStatusResponse
 from app.schemas.users import UserResponse, UserUpdateRequest, VerificationStatusResponse
-from app.services import user_service
+from app.services import user_service, wallet_service
 
 router = APIRouter(prefix="/users", tags=["Users"])
 
@@ -132,3 +133,54 @@ async def update_fcm_token(
     current_user.fcm_token_updated = datetime.now(timezone.utc)
     await db.commit()
     return success_response("FCM token updated successfully.")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GET /users/daily-limit-status
+# ══════════════════════════════════════════════════════════════════════════════
+
+from app.core.dependencies import TIER_DAILY_LIMITS  # noqa: E402 — deferred import
+
+
+@router.get("/daily-limit-status", response_model=dict)
+async def get_daily_limit_status(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Return how much the user has spent today vs their tier daily limit.
+
+    Fields:
+      - verification_tier: current KYC tier (0-4)
+      - daily_limit: maximum PKR allowed per day for this tier
+      - spent_today: PKR already spent in current daily window
+      - remaining: daily_limit - spent_today
+      - resets_at: ISO-8601 UTC timestamp of the next midnight reset
+    """
+    from datetime import datetime, timezone
+
+    wallet = await wallet_service.get_wallet(db, current_user.id)
+    await wallet_service.check_and_reset_daily_limit(db, wallet)
+
+    tier = current_user.verification_tier
+    daily_limit = TIER_DAILY_LIMITS.get(tier, 0)
+    spent = wallet.daily_spent
+    remaining = max(daily_limit - spent, 0)
+
+    # Next midnight UTC
+    now_utc = datetime.now(timezone.utc)
+    midnight_utc = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    from datetime import timedelta
+    resets_at = (midnight_utc + timedelta(days=1)).isoformat()
+
+    status_data = DailyLimitStatusResponse(
+        verification_tier=tier,
+        daily_limit=daily_limit,
+        spent_today=spent,
+        remaining=remaining,
+        resets_at=resets_at,
+    )
+    return success_response(
+        message="Daily limit status retrieved successfully.",
+        data=status_data.model_dump(),
+    )

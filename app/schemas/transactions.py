@@ -213,3 +213,66 @@ class PendingTransactionResponse(BaseModel):
     recipient_name: str = Field(..., description="Full name of the recipient")
 
     model_config = {"from_attributes": True}
+
+
+class TopUpReceiptResponse(BaseModel):
+    """Receipt returned by POST /transactions/topup."""
+
+    reference_number: str
+    phone_number: str
+    network: str
+    amount: Decimal
+    status: str = "completed"
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class BillReceiptResponse(BaseModel):
+    """Receipt returned by POST /transactions/bills/pay."""
+
+    reference_number: str
+    company: str
+    consumer_number: str
+    amount: Decimal
+    status: str = "completed"
+    bill_info: dict
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ExternalTransferReceiptResponse(BaseModel):
+    """Receipt returned by POST /transactions/send-external."""
+
+    reference_number: str
+    bank_code: str
+    account_number: str
+    amount: Decimal
+    status: str = "completed"
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class TransactionListResponse(BaseModel):
+    """Paginated list of transactions returned by GET /transactions/history."""
+
+    items: List[TransactionResponse]
+    total: int
+    page: int
+    per_page: int
+    has_next: bool
+
+
+class DailyLimitStatusResponse(BaseModel):
+    """Daily spend / limit data returned by GET /users/daily-limit-status."""
+
+    verification_tier: int
+    daily_limit: Decimal
+    spent_today: Decimal
+    remaining: Decimal
+    resets_at: Optional[str] = Field(
+        None,
+        description="ISO-8601 UTC timestamp when the daily window resets (midnight)",
+    )

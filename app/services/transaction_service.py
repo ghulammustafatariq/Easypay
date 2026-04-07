@@ -494,8 +494,432 @@ async def _execute_transfer(
     await db.refresh(new_tx)
 
     logger.info(
-        "P2P transfer: %s â†’ %s | PKR %.2f | ref=%s",
+        "P2P transfer: %s → %s | PKR %.2f | ref=%s",
         sender.phone_number, recipient.phone_number, amount, reference,
     )
     return new_tx
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# NETWORK_PREFIXES — mobile operator detection from phone prefix
+# ══════════════════════════════════════════════════════════════════════════════
+
+NETWORK_PREFIXES: dict[str, str] = {
+    # Jazz / Warid
+    "0300": "Jazz", "0301": "Jazz", "0302": "Jazz", "0303": "Jazz",
+    "0304": "Jazz", "0305": "Jazz", "0306": "Jazz", "0307": "Jazz",
+    "0308": "Jazz", "0309": "Jazz",
+    "0311": "Jazz", "0312": "Jazz", "0313": "Jazz", "0314": "Jazz",
+    "0315": "Jazz", "0316": "Jazz", "0317": "Jazz", "0318": "Jazz",
+    "0319": "Jazz",
+    # Telenor
+    "0340": "Telenor", "0341": "Telenor", "0342": "Telenor",
+    "0343": "Telenor", "0344": "Telenor", "0345": "Telenor",
+    "0346": "Telenor", "0347": "Telenor", "0348": "Telenor",
+    # Zong
+    "0310": "Zong", "0320": "Zong", "0321": "Zong", "0322": "Zong",
+    "0323": "Zong", "0324": "Zong", "0325": "Zong", "0326": "Zong",
+    "0327": "Zong", "0328": "Zong", "0329": "Zong",
+    # Ufone
+    "0330": "Ufone", "0331": "Ufone", "0332": "Ufone", "0333": "Ufone",
+    "0334": "Ufone", "0335": "Ufone", "0336": "Ufone", "0337": "Ufone",
+    "0338": "Ufone", "0339": "Ufone",
+}
+
+
+def _detect_network(phone_number: str) -> str | None:
+    """
+    Extract the 04-digit prefix from a Pakistani mobile number and map to operator.
+    Accepts formats: 03XXXXXXXXX or +923XXXXXXXXX.
+    Returns None if the prefix is unrecognised.
+    """
+    # Normalise to local format
+    if phone_number.startswith("+92"):
+        phone_number = "0" + phone_number[3:]
+    prefix = phone_number[:4]
+    return NETWORK_PREFIXES.get(prefix)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# send_external — simulated inter-bank / JazzCash transfer
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def send_external(
+    db: AsyncSession,
+    user_id: str | uuid.UUID,
+    data,  # ExternalTransferRequest
+) -> Transaction:
+    """
+    Simulated external bank transfer (JazzCash / HBL / etc.).
+
+    - PIN is verified by the route layer before this is called.
+    - Deducts from sender wallet (ACID, FOR UPDATE).
+    - Inserts Transaction(type='bank_transfer').
+    - Inserts Notification for sender.
+    - Runs fraud detection after commit.
+    """
+    uid = _parse_uuid(user_id)
+    sender = await _fetch_user_with_wallet(db, uid, "Sender not found.")
+
+    # Wallet guards
+    await wallet_service.reset_daily_limit_if_needed(db, sender.wallet)
+    allowed_limit = _TIER_DAILY_LIMITS.get(sender.verification_tier, Decimal("0.00"))
+    if allowed_limit == Decimal("0.00"):
+        raise DailyLimitExceededError(
+            detail="Complete KYC to enable external transfers.",
+            error_code="WALLET_TIER_NOT_VERIFIED",
+        )
+    if sender.wallet.daily_spent + data.amount > allowed_limit:
+        remaining = allowed_limit - sender.wallet.daily_spent
+        raise DailyLimitExceededError(
+            detail=(
+                f"Transfer would exceed daily limit of PKR {allowed_limit:,.2f}. "
+                f"Remaining: PKR {remaining:,.2f}."
+            ),
+        )
+    if sender.wallet.balance < data.amount:
+        raise InsufficientBalanceError(
+            detail=f"Balance PKR {sender.wallet.balance:,.2f}. Need PKR {data.amount:,.2f}.",
+        )
+    if sender.wallet.is_frozen:
+        raise WalletFrozenError()
+
+    # Idempotency
+    if data.idempotency_key:
+        result = await db.execute(
+            select(Transaction).where(Transaction.idempotency_key == data.idempotency_key)
+        )
+        existing = result.scalars().first()
+        if existing:
+            return existing
+
+    reference = security.generate_reference()
+    now_utc = datetime.now(timezone.utc)
+
+    async with db.begin():
+        wallet_res = await db.execute(
+            select(Wallet).where(Wallet.user_id == uid).with_for_update()
+        )
+        wallet: Wallet = wallet_res.scalars().first()
+
+        if wallet.balance < data.amount:
+            raise InsufficientBalanceError()
+
+        wallet.balance -= data.amount
+        wallet.daily_spent += data.amount
+
+        new_tx = Transaction(
+            reference_number=reference,
+            sender_id=uid,
+            recipient_id=None,
+            amount=data.amount,
+            fee=Decimal("0.00"),
+            type="bank_transfer",
+            status="completed",
+            description=data.note,
+            idempotency_key=data.idempotency_key,
+            external_ref=f"{data.bank_code}:{data.account_number}",
+            completed_at=now_utc,
+            tx_metadata={
+                "bank_code": data.bank_code,
+                "account_number": data.account_number,
+                "simulated": True,
+            },
+        )
+        db.add(new_tx)
+        db.add(Notification(
+            user_id=uid,
+            title="Bank Transfer Sent",
+            body=(
+                f"PKR {data.amount:,.2f} sent to {data.bank_code} "
+                f"a/c {data.account_number[-4:].rjust(len(data.account_number), '*')}. "
+                f"Ref: {reference}"
+            ),
+            type="transaction",
+            data={"reference_number": reference, "amount": str(data.amount)},
+        ))
+
+    await db.refresh(new_tx)
+    try:
+        await fraud_service.evaluate_transaction(db, new_tx, sender)
+    except Exception as exc:
+        logger.error("Fraud evaluation failed for ext-tx %s: %s", new_tx.id, exc)
+
+    logger.info("External transfer: %s → %s/%s | PKR %.2f | ref=%s",
+                sender.phone_number, data.bank_code, data.account_number,
+                data.amount, reference)
+    return new_tx
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# process_topup — mobile network recharge
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def process_topup(
+    db: AsyncSession,
+    user_id: str | uuid.UUID,
+    data,  # TopUpRequest
+) -> Transaction:
+    """
+    Mobile network top-up.
+
+    Network is detected from NETWORK_PREFIXES if not explicitly given; the
+    request schema already validates the explicit `network` field.
+
+    - Deducts amount from sender wallet (ACID, FOR UPDATE).
+    - Inserts Transaction(type='topup').
+    - Inserts Notification for sender.
+    """
+    uid = _parse_uuid(user_id)
+    sender = await _fetch_user_with_wallet(db, uid, "User not found.")
+
+    # Auto-detect network if schema allows override (TopUpRequest has explicit network)
+    network = data.network
+    detected = _detect_network(data.phone_number)
+    if detected and network != detected:
+        # Log mismatch but trust explicit field from validated schema
+        logger.debug("Network explicit=%s detected=%s for %s", network, detected, data.phone_number)
+
+    # Wallet guards
+    await wallet_service.reset_daily_limit_if_needed(db, sender.wallet)
+    if sender.wallet.balance < data.amount:
+        raise InsufficientBalanceError(
+            detail=f"Balance PKR {sender.wallet.balance:,.2f}. Need PKR {data.amount:,.2f}.",
+        )
+    if sender.wallet.is_frozen:
+        raise WalletFrozenError()
+
+    reference = security.generate_reference()
+    now_utc = datetime.now(timezone.utc)
+
+    async with db.begin():
+        wallet_res = await db.execute(
+            select(Wallet).where(Wallet.user_id == uid).with_for_update()
+        )
+        wallet: Wallet = wallet_res.scalars().first()
+
+        if wallet.balance < data.amount:
+            raise InsufficientBalanceError()
+
+        wallet.balance -= data.amount
+        # Top-ups count toward daily_spent
+        wallet.daily_spent += data.amount
+
+        new_tx = Transaction(
+            reference_number=reference,
+            sender_id=uid,
+            recipient_id=None,
+            amount=data.amount,
+            fee=Decimal("0.00"),
+            type="topup",
+            status="completed",
+            description=f"{network} top-up for {data.phone_number}",
+            completed_at=now_utc,
+            tx_metadata={
+                "phone_number": data.phone_number,
+                "network": network,
+                "simulated": True,
+            },
+        )
+        db.add(new_tx)
+        db.add(Notification(
+            user_id=uid,
+            title="Top-Up Successful",
+            body=f"PKR {data.amount:,.2f} {network} top-up sent to {data.phone_number}. Ref: {reference}",
+            type="transaction",
+            data={"reference_number": reference, "amount": str(data.amount), "network": network},
+        ))
+
+    await db.refresh(new_tx)
+    try:
+        await fraud_service.evaluate_transaction(db, new_tx, sender)
+    except Exception as exc:
+        logger.error("Fraud evaluation failed for topup %s: %s", new_tx.id, exc)
+
+    logger.info("Top-up: %s → %s (%s) | PKR %.2f | ref=%s",
+                sender.phone_number, data.phone_number, network, data.amount, reference)
+    return new_tx
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# pay_bill — utility / bill payment
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Simulated bill info returned to the client before deduction
+_SIMULATED_BILL_INFO: dict = {
+    "due_date": "2026-04-30",
+    "billing_month": "March 2026",
+    "units_consumed": None,
+    "arrears": "0.00",
+    "status": "unpaid",
+}
+
+
+async def pay_bill(
+    db: AsyncSession,
+    user_id: str | uuid.UUID,
+    data,  # BillPayRequest
+) -> Transaction:
+    """
+    Utility bill payment (LESCO, SNGPL, PTCL, etc.) — fully simulated.
+
+    - Deducts amount from sender wallet (ACID, FOR UPDATE).
+    - Inserts Transaction(type='bill').
+    - Inserts Notification for sender.
+    """
+    uid = _parse_uuid(user_id)
+    sender = await _fetch_user_with_wallet(db, uid, "User not found.")
+
+    await wallet_service.reset_daily_limit_if_needed(db, sender.wallet)
+    if sender.wallet.balance < data.amount:
+        raise InsufficientBalanceError(
+            detail=f"Balance PKR {sender.wallet.balance:,.2f}. Need PKR {data.amount:,.2f}.",
+        )
+    if sender.wallet.is_frozen:
+        raise WalletFrozenError()
+
+    reference = security.generate_reference()
+    now_utc = datetime.now(timezone.utc)
+
+    async with db.begin():
+        wallet_res = await db.execute(
+            select(Wallet).where(Wallet.user_id == uid).with_for_update()
+        )
+        wallet: Wallet = wallet_res.scalars().first()
+
+        if wallet.balance < data.amount:
+            raise InsufficientBalanceError()
+
+        wallet.balance -= data.amount
+        wallet.daily_spent += data.amount
+
+        bill_meta = {
+            **_SIMULATED_BILL_INFO,
+            "company": data.company,
+            "consumer_number": data.consumer_number,
+            "simulated": True,
+        }
+
+        new_tx = Transaction(
+            reference_number=reference,
+            sender_id=uid,
+            recipient_id=None,
+            amount=data.amount,
+            fee=Decimal("0.00"),
+            type="bill",
+            status="completed",
+            description=f"{data.company} bill — consumer {data.consumer_number}",
+            completed_at=now_utc,
+            tx_metadata=bill_meta,
+        )
+        db.add(new_tx)
+        db.add(Notification(
+            user_id=uid,
+            title="Bill Payment Successful",
+            body=(
+                f"PKR {data.amount:,.2f} paid to {data.company}. "
+                f"Consumer: {data.consumer_number}. Ref: {reference}"
+            ),
+            type="transaction",
+            data={"reference_number": reference, "amount": str(data.amount), "company": data.company},
+        ))
+
+    await db.refresh(new_tx)
+    try:
+        await fraud_service.evaluate_transaction(db, new_tx, sender)
+    except Exception as exc:
+        logger.error("Fraud evaluation failed for bill %s: %s", new_tx.id, exc)
+
+    logger.info("Bill pay: %s → %s (ref=%s) | PKR %.2f",
+                sender.phone_number, data.company, reference, data.amount)
+    return new_tx
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# get_transaction_history — paginated, filtered
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def get_transaction_history(
+    db: AsyncSession,
+    user_id: str | uuid.UUID,
+    params,  # TransactionHistoryRequest
+) -> dict:
+    """
+    Returns paginated transaction history for the authenticated user.
+
+    Matches on sender_id OR recipient_id so all sides of a transfer appear.
+    Supports filtering by type, status, start_date, end_date.
+    """
+    from sqlalchemy import and_, func as sa_func, or_
+
+    uid = _parse_uuid(user_id)
+    offset = (params.page - 1) * params.per_page
+
+    conditions = [or_(Transaction.sender_id == uid, Transaction.recipient_id == uid)]
+
+    if params.tx_type:
+        conditions.append(Transaction.type == params.tx_type)
+    if params.status:
+        conditions.append(Transaction.status == params.status)
+    if params.start_date:
+        conditions.append(Transaction.created_at >= params.start_date)
+    if params.end_date:
+        conditions.append(Transaction.created_at <= params.end_date)
+
+    where_clause = and_(*conditions)
+
+    # Total count
+    count_result = await db.execute(
+        select(sa_func.count()).select_from(Transaction).where(where_clause)
+    )
+    total: int = count_result.scalar_one()
+
+    # Page of results
+    rows_result = await db.execute(
+        select(Transaction)
+        .where(where_clause)
+        .order_by(Transaction.created_at.desc())
+        .offset(offset)
+        .limit(params.per_page)
+    )
+    items = rows_result.scalars().all()
+
+    return {
+        "items": items,
+        "total": total,
+        "page": params.page,
+        "per_page": params.per_page,
+        "has_next": (offset + params.per_page) < total,
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# get_transaction_by_id — single record, ownership enforced
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def get_transaction_by_id(
+    db: AsyncSession,
+    user_id: str | uuid.UUID,
+    tx_id: str | uuid.UUID,
+) -> Transaction:
+    """
+    Fetch a single transaction by UUID.
+    Only the sender OR recipient may retrieve it.
+    Raises 404 if not found or caller is not a party to the transaction.
+    """
+    from sqlalchemy import or_
+
+    uid = _parse_uuid(user_id)
+    tid = _parse_uuid(tx_id)
+
+    result = await db.execute(
+        select(Transaction).where(
+            Transaction.id == tid,
+            or_(Transaction.sender_id == uid, Transaction.recipient_id == uid),
+        )
+    )
+    tx = result.scalars().first()
+    if not tx:
+        raise HTTPException(status_code=404, detail="Transaction not found.")
+    return tx
 
