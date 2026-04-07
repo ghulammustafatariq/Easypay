@@ -22,7 +22,11 @@ from pydantic import BaseModel, Field, field_validator
 class SendMoneyRequest(BaseModel):
     """
     Initiate a peer-to-peer transfer.
-    Returns PendingTransactionResponse; money moves only after biometric confirmation.
+
+    Auth: provide EITHER pin OR biometric_token (not both required).
+      - biometric_token="local_device_success" → hardware biometric mock
+      - pin="XXXX" → 4-digit transaction PIN (Bcrypt verified)
+    If neither is supplied the request is rejected with 400.
     """
 
     recipient_identifier: str = Field(
@@ -36,6 +40,18 @@ class SendMoneyRequest(BaseModel):
         None,
         max_length=100,
         description="Unique client key to prevent duplicate submissions",
+    )
+    pin: Optional[str] = Field(
+        None,
+        pattern=r"^\d{4}$",
+        description="4-digit transaction PIN — required if biometric_token is absent",
+    )
+    biometric_token: Optional[str] = Field(
+        None,
+        description=(
+            "Hardware biometric mock token from the mobile device. "
+            "Pass 'local_device_success' to authorise via biometric."
+        ),
     )
 
 
