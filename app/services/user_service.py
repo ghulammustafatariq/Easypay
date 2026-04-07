@@ -10,20 +10,25 @@ Critical Points observed:
 """
 from __future__ import annotations
 
+import base64
+import io
 import logging
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 
 import cloudinary
 import cloudinary.uploader
+import qrcode
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
+from app.core import security
 from app.core.config import settings
-from app.models.database import User, Wallet
+from app.models.database import OTPCode, User, Wallet
 from app.schemas.users import UserUpdateRequest
 
 logger = logging.getLogger("easypay")
@@ -199,3 +204,215 @@ async def get_verification_status(
         "daily_limit": wallet.daily_limit if wallet else Decimal("0.00"),
         "daily_spent": wallet.daily_spent if wallet else Decimal("0.00"),
     }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# B15 — LOOKUP + SEARCH
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def get_user_by_phone(
+    db: AsyncSession,
+    phone_number: str,
+) -> User | None:
+    """Return user by phone number, or None if not found."""
+    result = await db.execute(
+        select(User).where(User.phone_number == phone_number)
+    )
+    return result.scalar_one_or_none()
+
+
+async def search_users(
+    db: AsyncSession,
+    query: str,
+    exclude_user_id: uuid.UUID,
+) -> list[dict]:
+    """
+    Search users by phone number prefix or full_name substring.
+    Returns at most 10 results, excluding the requesting user.
+    Phone numbers are masked (Rule 2 — do not expose full phone to peers).
+    """
+    result = await db.execute(
+        select(User)
+        .where(
+            User.id != exclude_user_id,
+            User.is_active == True,
+            or_(
+                User.phone_number.ilike(f"%{query}%"),
+                User.full_name.ilike(f"%{query}%"),
+            ),
+        )
+        .limit(10)
+    )
+    users = result.scalars().all()
+
+    def _mask_phone(phone: str) -> str:
+        """Mask middle digits: +92300****567"""
+        if len(phone) < 7:
+            return phone
+        return phone[:5] + "****" + phone[-3:]
+
+    return [
+        {
+            "id": str(u.id),
+            "full_name": u.full_name,
+            "phone_number": _mask_phone(u.phone_number),
+            "profile_photo_url": u.profile_photo_url,
+        }
+        for u in users
+    ]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# B15 — QR CODE
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def get_user_qr_data(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+) -> str:
+    """
+    Generate a QR code PNG (base64-encoded) encoding the user's phone number.
+
+    The QR payload is the user's phone number — safe to encode (not PII-critical
+    for sender identification in a payment context).
+
+    Returns:
+        Base64-encoded PNG string (no data-URI prefix).
+    """
+    uid = _parse_uuid(user_id)
+    result = await db.execute(select(User).where(User.id == uid))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    qr = qrcode.QRCode(
+        version=1,
+        error_correction=qrcode.constants.ERROR_CORRECT_L,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(user.phone_number)
+    qr.make(fit=True)
+
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return base64.b64encode(buf.read()).decode("utf-8")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# B15 — BIOMETRIC TOGGLE
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def _verify_otp_for_action(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    otp_code: str,
+    purpose: str,
+) -> None:
+    """
+    Shared OTP verification helper for security-sensitive user actions.
+
+    Finds the latest unused, non-expired OTP for the given user + purpose,
+    verifies it via Bcrypt, marks it used, and commits.
+
+    Raises:
+        HTTPException 400 — OTP not found, expired, or invalid.
+    """
+    now = datetime.now(timezone.utc)
+    result = await db.execute(
+        select(OTPCode)
+        .where(
+            OTPCode.user_id == user_id,
+            OTPCode.purpose == purpose,
+            OTPCode.is_used == False,
+            OTPCode.expires_at > now,
+        )
+        .order_by(OTPCode.created_at.desc())
+        .limit(1)
+    )
+    otp_record = result.scalar_one_or_none()
+
+    if not otp_record:
+        raise HTTPException(
+            status_code=400,
+            detail="OTP not found or has expired. Please request a new one.",
+        )
+
+    if not security.verify_otp(otp_code, otp_record.code_hash):
+        raise HTTPException(status_code=400, detail="Invalid OTP code.")
+
+    otp_record.is_used = True
+    await db.commit()
+
+
+async def toggle_biometric(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    enable: bool,
+    otp_code: str,
+) -> User:
+    """
+    Enable or disable biometric login for the authenticated user.
+
+    Requires OTP (purpose="security_change") to confirm intent.
+    Returns the updated user object.
+    """
+    await _verify_otp_for_action(db, user_id, otp_code, "security_change")
+
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    user.biometric_enabled = enable
+    await db.commit()
+    await db.refresh(user)
+
+    logger.info(
+        "Biometric %s for user %s",
+        "enabled" if enable else "disabled",
+        user_id,
+    )
+    return user
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# B15 — ACCOUNT DEACTIVATION
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def deactivate_account(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    password: str,
+    otp_code: str,
+) -> None:
+    """
+    Soft-deactivate a user account.
+
+    Requires:
+      1. Correct password (Bcrypt verify).
+      2. Valid OTP (purpose="security_change").
+
+    Sets is_active=False, is_locked=True.  Data is preserved (soft delete).
+
+    Raises:
+        HTTPException 400 — wrong password.
+        HTTPException 400 — invalid/expired OTP.
+    """
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    if not security.verify_password(password, user.password_hash):
+        raise HTTPException(status_code=400, detail="Incorrect password.")
+
+    await _verify_otp_for_action(db, user_id, otp_code, "security_change")
+
+    user.is_active = False
+    user.is_locked = True
+    await db.commit()
+
+    logger.info("Account deactivated for user %s", user_id)

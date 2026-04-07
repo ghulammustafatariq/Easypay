@@ -80,7 +80,7 @@ async def get_unread_count(
 ):
     """Return the number of unread notifications (for app badge display)."""
     count = await notification_service.get_unread_count(db, current_user.id)
-    return success_response(data={"unread_count": count})
+    return success_response(message="Unread count retrieved.", data={"unread_count": count})
 
 
 # ══════════════════════════════════════════════════════════════════════════════

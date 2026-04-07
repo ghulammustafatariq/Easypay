@@ -184,3 +184,105 @@ async def get_daily_limit_status(
         message="Daily limit status retrieved successfully.",
         data=status_data.model_dump(),
     )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GET /users/search  (B15)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/search", response_model=dict)
+async def search_users(
+    q: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Search for users by phone number or name (max 10 results).
+    Phone numbers are masked in results (Rule 2).
+    """
+    if len(q) < 3:
+        return success_response(
+            message="Query too short.",
+            data={"results": [], "count": 0},
+        )
+    results = await user_service.search_users(db, q, current_user.id)
+    return success_response(
+        message="Search completed.",
+        data={"results": results, "count": len(results)},
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GET /users/me/qr  (B15)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/me/qr", response_model=dict)
+async def get_my_qr_code(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Generate a QR code PNG (base64) encoding the user's phone number.
+    The mobile app renders this for peer-to-peer payment scanning.
+    """
+    qr_b64 = await user_service.get_user_qr_data(db, current_user.id)
+    return success_response(
+        message="QR code generated.",
+        data={"qr_base64": qr_b64},
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /users/me/biometric  (B15)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class BiometricToggleRequest(BaseModel):
+    enable: bool
+    otp_code: str
+
+
+@router.post("/me/biometric", response_model=dict)
+async def toggle_biometric(
+    body: BiometricToggleRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Enable or disable biometric login.  Requires a valid security_change OTP.
+    """
+    user = await user_service.toggle_biometric(
+        db, current_user.id, body.enable, body.otp_code
+    )
+    return success_response(
+        message=f"Biometric {'enabled' if body.enable else 'disabled'} successfully.",
+        data={"biometric_enabled": user.biometric_enabled},
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /users/me/deactivate  (B15)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class DeactivateAccountRequest(BaseModel):
+    password: str
+    otp_code: str
+
+
+@router.post("/me/deactivate", response_model=dict)
+async def deactivate_account(
+    body: DeactivateAccountRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Soft-deactivate the authenticated user's account.
+    Requires correct password + valid security_change OTP.
+    Data is preserved; account can be reactivated by an admin.
+    """
+    await user_service.deactivate_account(
+        db, current_user.id, body.password, body.otp_code
+    )
+    return success_response(
+        message="Account deactivated successfully. Contact support to reactivate.",
+        data={},
+    )
