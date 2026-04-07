@@ -293,11 +293,8 @@ async def health_check() -> dict:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Router registration — add as each module is built in subsequent steps
+# Router registration — all v1 routes via the combined api_router
 # ─────────────────────────────────────────────────────────────────────────────
-# from app.api.v1 import auth, wallet, transactions, notifications
-# from app.api.v1 import kyc, business, banking, ai, users, admin
-# app.include_router(auth.router,          prefix="/api/v1/auth",          tags=["Auth"])
-# app.include_router(wallet.router,        prefix="/api/v1/wallet",        tags=["Wallet"])
-# app.include_router(transactions.router,  prefix="/api/v1/transactions",  tags=["Transactions"])
-# ... (uncomment as modules are created)
+from app.api.v1.router import api_router  # noqa: E402 — must follow app creation
+
+app.include_router(api_router)
