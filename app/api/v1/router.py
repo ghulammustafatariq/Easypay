@@ -9,25 +9,29 @@ Commented-out lines will be uncommented when the corresponding module is built.
 """
 from fastapi import APIRouter
 
-from app.api.v1 import auth
+from app.api.v1 import auth, users, wallets
 
 api_router = APIRouter(prefix="/api/v1")
 
 # ── Auth (B07) ────────────────────────────────────────────────────────────────
 api_router.include_router(auth.router)
 
+# ── Users (B08) ───────────────────────────────────────────────────────────────
+api_router.include_router(users.router)
+
+# ── Wallets (B08) ─────────────────────────────────────────────────────────────
+api_router.include_router(wallets.router)
+
 # ── Remaining routers — uncomment as each module is built ────────────────────
-# from app.api.v1 import wallet
 # from app.api.v1 import transactions
 # from app.api.v1 import notifications
 # from app.api.v1 import kyc
 # from app.api.v1 import business
 # from app.api.v1 import banking
 # from app.api.v1 import ai
-# from app.api.v1 import users
 # from app.api.v1 import admin
 #
-# api_router.include_router(wallet.router)
+# api_router.include_router(transactions.router)
 # api_router.include_router(transactions.router)
 # api_router.include_router(notifications.router)
 # api_router.include_router(kyc.router)

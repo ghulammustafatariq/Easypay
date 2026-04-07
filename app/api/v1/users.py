@@ -1,0 +1,111 @@
+"""
+app/api/v1/users.py — EasyPay v3.0 User Profile Endpoints
+
+Rules Enforced:
+  Rule  2 — NEVER return password_hash / pin_hash / cnic_encrypted.
+             All user responses go through UserResponse which omits those fields.
+  Rule  9 — ALL routes require JWT (Depends(get_current_user)).
+  Rule 10 — All errors use error_response() envelope via EasyPayException /
+             HTTPException, handled globally in main.py.
+"""
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.dependencies import get_current_user, get_db
+from app.models.database import User
+from app.schemas.base import success_response
+from app.schemas.users import UserResponse, UserUpdateRequest, VerificationStatusResponse
+from app.services import user_service
+
+router = APIRouter(prefix="/users", tags=["Users"])
+
+
+# ── Inline request model for photo upload ────────────────────────────────────
+class PhotoUploadRequest(BaseModel):
+    base64_image: str
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GET /users/me
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/me", response_model=dict)
+async def get_my_profile(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Return the authenticated user's full profile.
+    Wallet and business_profile are eagerly loaded.
+    """
+    user = await user_service.get_user_profile(db, current_user.id)
+    return success_response(
+        message="Profile retrieved successfully.",
+        data=UserResponse.model_validate(user).model_dump(),
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PATCH /users/me
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.patch("/me", response_model=dict)
+async def update_my_profile(
+    body: UserUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Update the authenticated user's editable fields
+    (email, full_name, profile_photo_url).
+    Only provided (non-None) fields are changed.
+    """
+    user = await user_service.update_profile(db, current_user.id, body)
+    return success_response(
+        message="Profile updated successfully.",
+        data=UserResponse.model_validate(user).model_dump(),
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /users/me/photo
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.post("/me/photo", response_model=dict)
+async def upload_my_photo(
+    body: PhotoUploadRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Upload a base64-encoded profile photo to Cloudinary.
+    Returns the CDN URL of the uploaded image.
+    """
+    url = await user_service.upload_profile_photo(
+        db, current_user.id, body.base64_image
+    )
+    return success_response(
+        message="Profile photo uploaded successfully.",
+        data={"url": url},
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GET /users/me/verification-status
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/me/verification-status", response_model=dict)
+async def get_my_verification_status(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Return the authenticated user's current KYC tier, boolean flags,
+    and the resulting daily transaction limits.
+    """
+    status_data = await user_service.get_verification_status(db, current_user.id)
+    return success_response(
+        message="Verification status retrieved successfully.",
+        data=VerificationStatusResponse(**status_data).model_dump(),
+    )
