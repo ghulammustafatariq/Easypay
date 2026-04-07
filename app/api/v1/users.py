@@ -97,7 +97,7 @@ async def upload_my_photo(
 # GET /users/me/verification-status
 # ══════════════════════════════════════════════════════════════════════════════
 
-@router.get("/me/verification-status", response_model=dict)
+@router.get("/verification-status", response_model=dict)
 async def get_my_verification_status(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),

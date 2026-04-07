@@ -324,3 +324,17 @@ def get_user_tier(user) -> int:
         return 1
 
     return 0
+
+
+async def calculate_and_save_tier(db: AsyncSession, user) -> int:
+    """
+    Compute the user's live verification tier and persist it.
+
+    Critical Point 15: MUST be called after any KYC flag changes.
+    The tier is NOT auto-calculated — it must be explicitly saved.
+    Returns the computed tier integer.
+    """
+    tier = get_user_tier(user)
+    user.verification_tier = tier
+    await db.commit()
+    return tier

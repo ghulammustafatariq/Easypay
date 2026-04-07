@@ -38,9 +38,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import security
 from app.core.config import settings
+from app.core.dependencies import calculate_and_save_tier
 from app.core.encryption import encrypt_sensitive, hash_fingerprint_data
 from app.core.exceptions import AIServiceUnavailableError, EasyPayException
-from app.models.database import FingerprintScan, User
+from app.models.database import FingerprintScan, Notification, User
 from app.schemas.kyc import (
     CNICExtractedData,
     FingerprintDataRequest,
@@ -127,16 +128,16 @@ async def process_cnic_upload(
 
     front_result = cloudinary.uploader.upload(
         front_uri,
-        folder="kyc_docs",
-        public_id=f"cnic_front_{uid}",
+        folder=f"easypay/cnic/{uid}",
+        public_id="front",
         overwrite=True,
         resource_type="image",
         type="private",
     )
     back_result = cloudinary.uploader.upload(
         back_uri,
-        folder="kyc_docs",
-        public_id=f"cnic_back_{uid}",
+        folder=f"easypay/cnic/{uid}",
+        public_id="back",
         overwrite=True,
         resource_type="image",
         type="private",
@@ -189,11 +190,21 @@ async def process_cnic_upload(
     user.cnic_front_url = front_url
     user.cnic_back_url = back_url
     user.cnic_verified = True
-    # Point 15: explicitly set tier — never assume auto-calculation
-    user.verification_tier = max(user.verification_tier, 2)
 
+    # Point 15: recalculate tier using live flags (CNIC alone = Tier 1 at most;
+    # Tier 2 requires BOTH cnic_verified + biometric_verified per get_user_tier)
+    new_tier = await calculate_and_save_tier(db, user)
+
+    # Notification — FCM wired in B13; insert record now (Rule 11)
+    db.add(Notification(
+        user_id=uid,
+        title="CNIC Verified ✅",
+        body="Your CNIC has been verified. Proceed to face verification to unlock Tier 2.",
+        type="system",
+        data={"step": "cnic", "tier": new_tier},
+    ))
     await db.commit()
-    logger.info("CNIC upload and verification completed for user %s (tier→%d)", uid, user.verification_tier)
+    logger.info("CNIC upload and verification completed for user %s (tier→%d)", uid, new_tier)
 
     return cnic_data
 
@@ -230,8 +241,8 @@ async def process_liveness_check(
     selfie_uri = f"data:image/jpeg;base64,{data.selfie_base64}"
     selfie_result = cloudinary.uploader.upload(
         selfie_uri,
-        folder="kyc_docs",
-        public_id=f"selfie_{uid}",
+        folder=f"easypay/selfies/{uid}",
+        public_id="liveness",
         overwrite=True,
         resource_type="image",
         type="private",
@@ -244,9 +255,16 @@ async def process_liveness_check(
     if user.phone_number == _DEMO_BYPASS_PHONE:
         user.biometric_verified = True
         user.biometric_verified_at = datetime.now(timezone.utc)
-        user.verification_tier = max(user.verification_tier, 3)
+        new_tier = await calculate_and_save_tier(db, user)
+        db.add(Notification(
+            user_id=uid,
+            title="Identity Verified ✅",
+            body=f"Face verification passed. Tier {new_tier} unlocked.",
+            type="system",
+            data={"step": "liveness", "tier": new_tier},
+        ))
         await db.commit()
-        logger.info("Liveness demo bypass for user %s", uid)
+        logger.info("Liveness demo bypass for user %s (tier→%d)", uid, new_tier)
         return LivenessResult(
             is_live_person=True,
             face_match_confidence=0.999,
@@ -288,8 +306,15 @@ async def process_liveness_check(
     if is_match:
         user.biometric_verified = True
         user.biometric_verified_at = datetime.now(timezone.utc)
-        # Point 15: explicitly set tier
-        user.verification_tier = max(user.verification_tier, 3)
+        # Point 15: recalculate from live flags — cnic+biometric → Tier 2
+        new_tier = await calculate_and_save_tier(db, user)
+        db.add(Notification(
+            user_id=uid,
+            title="Identity Verified ✅",
+            body=f"Face verification passed. Tier {new_tier} unlocked.",
+            type="system",
+            data={"step": "liveness", "tier": new_tier},
+        ))
 
     await db.commit()
     logger.info(
@@ -359,18 +384,26 @@ async def process_fingerprint_data(
     # ── 4. NADRA simulation delay (Point 10) ──────────────────────────────────
     await asyncio.sleep(2.5)
 
-    # ── 5. Update user flags (Point 15: explicit tier set) ────────────────────
+    # ── 5. Update user flags (Point 15: recalculate from live flags) ──────────
     now_utc = datetime.now(timezone.utc)
     user.fingerprint_verified = True
     user.fingerprint_verified_at = now_utc
     user.nadra_verified = True
     user.nadra_verification_id = verisys_ref
-    user.verification_tier = max(user.verification_tier, 3)
+    # fingerprint_verified + nadra_verified → get_user_tier returns 3
+    new_tier = await calculate_and_save_tier(db, user)
 
+    db.add(Notification(
+        user_id=uid,
+        title="NADRA Verified ✅",
+        body=f"Fingerprint biometric matched via NADRA VERISYS. Tier {new_tier} unlocked.",
+        type="system",
+        data={"step": "fingerprint", "nadra_ref": verisys_ref, "tier": new_tier},
+    ))
     await db.commit()
     logger.info(
         "Fingerprint verification completed for user %s (ref=%s, tier→%d)",
-        uid, verisys_ref, user.verification_tier,
+        uid, verisys_ref, new_tier,
     )
 
     # ── 6. Calculate average confidence from quality scores ───────────────────

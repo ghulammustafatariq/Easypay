@@ -8,10 +8,11 @@ Rules Enforced:
   Point 15 — verification_tier is explicitly updated after each KYC step
               (enforced in kyc_service).
 """
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_current_user, get_db
+from app.core.limiter import limiter
 from app.models.database import User
 from app.schemas.base import success_response
 from app.schemas.kyc import (
@@ -21,17 +22,19 @@ from app.schemas.kyc import (
     LivenessResult,
     LivenessVerifyRequest,
 )
-from app.services import kyc_service
+from app.services import fingerprint_service, kyc_service
 
-router = APIRouter(prefix="/kyc", tags=["KYC & Biometrics"])
+router = APIRouter(prefix="/users", tags=["KYC & Biometrics"])
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# POST /kyc/cnic
+# POST /users/upload-cnic  (Rate: 5/day)
 # ══════════════════════════════════════════════════════════════════════════════
 
-@router.post("/cnic", status_code=status.HTTP_200_OK, response_model=dict)
+@router.post("/upload-cnic", status_code=status.HTTP_200_OK, response_model=dict)
+@limiter.limit("5/day")
 async def upload_cnic(
+    request: Request,
     data: CNICUploadRequest,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -57,11 +60,13 @@ async def upload_cnic(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# POST /kyc/liveness
+# POST /users/verify-liveness  (Rate: 3/day)
 # ══════════════════════════════════════════════════════════════════════════════
 
-@router.post("/liveness", status_code=status.HTTP_200_OK, response_model=dict)
+@router.post("/verify-liveness", status_code=status.HTTP_200_OK, response_model=dict)
+@limiter.limit("3/day")
 async def verify_liveness(
+    request: Request,
     data: LivenessVerifyRequest,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -91,11 +96,13 @@ async def verify_liveness(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# POST /kyc/fingerprint
+# POST /users/verify-fingerprint  (Rate: 3/day)
 # ══════════════════════════════════════════════════════════════════════════════
 
-@router.post("/fingerprint", status_code=status.HTTP_200_OK, response_model=dict)
+@router.post("/verify-fingerprint", status_code=status.HTTP_200_OK, response_model=dict)
+@limiter.limit("3/day")
 async def submit_fingerprint(
+    request: Request,
     data: FingerprintDataRequest,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -109,7 +116,7 @@ async def submit_fingerprint(
     - Sets fingerprint_verified=True, nadra_verified=True, tier to min 3.
     - Returns the exact NADRA success message required by spec.
     """
-    result: FingerprintVerifyResponse = await kyc_service.process_fingerprint_data(
+    result: FingerprintVerifyResponse = await fingerprint_service.process_fingerprint_scan(
         db,
         current_user.id,
         data,
