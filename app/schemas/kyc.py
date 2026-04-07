@@ -153,5 +153,9 @@ class FingerprintVerifyResponse(BaseModel):
         le=1.0,
         description="Overall match confidence across 8 fingers",
     )
+    message: str = Field(
+        ...,
+        description="Human-readable verification result message",
+    )
 
     model_config = {"from_attributes": True}

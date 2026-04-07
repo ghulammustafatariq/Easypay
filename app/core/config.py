@@ -50,6 +50,14 @@ class Settings(BaseSettings):
     DEEPSEEK_API_KEY: str = ""
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
 
+    # ── Google Gemini (Vision OCR) ────────────────────────────────────────────
+    GEMINI_API_KEY: str = ""
+
+    # ── Face++ (Liveness / Face Compare) ─────────────────────────────────────
+    FACEPLUSPLUS_API_KEY: str = ""
+    FACEPLUSPLUS_API_SECRET: str = ""
+    FACEPLUSPLUS_BASE_URL: str = "https://api-us.faceplusplus.com"
+
     # ── Business Verification Thresholds (Rule 14 / Point 14) ────────────────
     BUSINESS_AI_AUTO_APPROVE_THRESHOLD: float = 0.85
     BUSINESS_AI_MANUAL_REVIEW_THRESHOLD: float = 0.60
