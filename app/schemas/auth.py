@@ -121,6 +121,23 @@ class PasswordResetRequest(BaseModel):
         return _validate_password_strength(v)
 
 
+class PINVerifyRequest(BaseModel):
+    """PIN verification payload — used on /auth/pin/verify endpoint."""
+
+    pin: str = Field(
+        ...,
+        pattern=r"^\d{4}$",
+        description="Exactly 4 digits",
+        examples=["1234"],
+    )
+
+
+class FCMTokenRequest(BaseModel):
+    """FCM device token update payload."""
+
+    fcm_token: str = Field(..., min_length=1, description="Firebase Cloud Messaging device token")
+
+
 class RefreshTokenRequest(BaseModel):
     refresh_token: str = Field(..., description="JWT refresh token")
 

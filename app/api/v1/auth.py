@@ -13,13 +13,18 @@ Rules Enforced:
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from fastapi import Request as FastAPIRequest
+
 from app.core.dependencies import get_current_user, get_db
+from app.core.limiter import limiter
 from app.schemas.auth import (
+    FCMTokenRequest,
     LoginRequest,
     OTPSendRequest,
     OTPVerifyRequest,
     PasswordResetRequest,
     PINSetRequest,
+    PINVerifyRequest,
     RefreshTokenRequest,
     UserRegisterRequest,
 )
@@ -59,10 +64,10 @@ async def register(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# POST /auth/verify-otp
+# POST /auth/otp/verify
 # ─────────────────────────────────────────────────────────────────────────────
 @router.post(
-    "/verify-otp",
+    "/otp/verify",
     status_code=status.HTTP_200_OK,
     summary="Verify phone OTP and activate account",
 )
@@ -79,18 +84,20 @@ async def verify_otp(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# POST /auth/resend-otp
+# POST /auth/otp/send  — Rate limited: 3/hour
 # ─────────────────────────────────────────────────────────────────────────────
 @router.post(
-    "/resend-otp",
+    "/otp/send",
     status_code=status.HTTP_200_OK,
-    summary="Resend registration OTP",
+    summary="Resend registration OTP (rate limited: 3/hour)",
 )
+@limiter.limit("3/hour")
 async def resend_otp(
+    request: FastAPIRequest,
     data: OTPSendRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Resend the registration OTP to the user's phone."""
+    """Resend the registration OTP to the user's phone. Max 3 per hour per IP."""
     await auth_service.resend_otp(db, data.phone)
     return success_response("A new OTP has been sent to your phone number.")
 
@@ -134,7 +141,7 @@ async def login(
 # POST /auth/refresh
 # ─────────────────────────────────────────────────────────────────────────────
 @router.post(
-    "/refresh",
+    "/token/refresh",
     status_code=status.HTTP_200_OK,
     summary="Rotate refresh token and get new access token",
 )
@@ -176,7 +183,7 @@ async def logout(
 # POST /auth/password-reset/initiate
 # ─────────────────────────────────────────────────────────────────────────────
 @router.post(
-    "/password-reset/initiate",
+    "/password/reset/initiate",
     status_code=status.HTTP_200_OK,
     summary="Request a password-reset OTP",
 )
@@ -198,7 +205,7 @@ async def password_reset_initiate(
 # POST /auth/password-reset/complete
 # ─────────────────────────────────────────────────────────────────────────────
 @router.post(
-    "/password-reset/complete",
+    "/password/reset/complete",
     status_code=status.HTTP_200_OK,
     summary="Complete password reset using OTP",
 )
@@ -223,7 +230,7 @@ async def password_reset_complete(
 # POST /auth/pin  — JWT required
 # ─────────────────────────────────────────────────────────────────────────────
 @router.post(
-    "/pin",
+    "/pin/set",
     status_code=status.HTTP_200_OK,
     summary="Set or update transaction PIN",
 )
@@ -238,3 +245,29 @@ async def set_pin(
     """
     await auth_service.set_pin(db, current_user.id, data.pin)
     return success_response("Transaction PIN set successfully.")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# POST /auth/pin/verify  — JWT required
+# ─────────────────────────────────────────────────────────────────────────────
+@router.post(
+    "/pin/verify",
+    status_code=status.HTTP_200_OK,
+    summary="Verify transaction PIN (pre-auth check)",
+)
+async def verify_pin(
+    data: PINVerifyRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """
+    Verify the 4-digit transaction PIN for the authenticated user.
+
+    - Increments login_attempts on each failure.
+    - Resets counter on success.
+    - Locks account after 3 consecutive wrong PINs (PINLockedError → 403).
+    - Rule 1: Comparison is constant-time Bcrypt (security.verify_pin).
+    """
+    from app.core.dependencies import verify_transaction_pin
+    await verify_transaction_pin(pin=data.pin, current_user=current_user, db=db)
+    return success_response("PIN verified successfully.")

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_current_user, get_db
 from app.models.database import User
+from app.schemas.auth import FCMTokenRequest
 from app.schemas.base import success_response
 from app.schemas.users import UserResponse, UserUpdateRequest, VerificationStatusResponse
 from app.services import user_service
@@ -109,3 +110,25 @@ async def get_my_verification_status(
         message="Verification status retrieved successfully.",
         data=VerificationStatusResponse(**status_data).model_dump(),
     )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /users/fcm-token
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.post("/fcm-token", response_model=dict)
+async def update_fcm_token(
+    body: FCMTokenRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Register or update the Firebase Cloud Messaging device token for push
+    notifications. The token is tied to the authenticated user's account.
+    Called by the Android app on login and whenever FCM rotates the token.
+    """
+    from datetime import datetime, timezone
+    current_user.fcm_token = body.fcm_token
+    current_user.fcm_token_updated = datetime.now(timezone.utc)
+    await db.commit()
+    return success_response("FCM token updated successfully.")
