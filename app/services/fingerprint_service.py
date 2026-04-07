@@ -28,7 +28,8 @@ from app.core import security
 from app.core.dependencies import calculate_and_save_tier
 from app.core.encryption import hash_fingerprint_data
 from app.core.exceptions import EasyPayException
-from app.models.database import FingerprintScan, Notification, User
+from app.models.database import FingerprintScan, User
+from app.services import notification_service
 from app.schemas.kyc import FingerprintDataRequest, FingerprintVerifyResponse
 
 logger = logging.getLogger("easypay")
@@ -194,15 +195,14 @@ async def process_fingerprint_scan(
     # fingerprint_verified + nadra_verified → get_user_tier returns 3
     new_tier = await calculate_and_save_tier(db, user)
 
-    # ── 7. Notification record (Rule 11 — FCM wired in B13) ──────────────────
-    db.add(Notification(
-        user_id=uid,
+    # ── 7. Notification + FCM push (B13) ────────────────────────────────────
+    await notification_service.create_notification(
+        db, uid,
         title="NADRA Verified ✅",
         body=f"Fingerprint biometric matched via NADRA VERISYS. Tier {new_tier} unlocked.",
         type="system",
         data={"step": "fingerprint", "nadra_ref": verification_id, "tier": new_tier},
-    ))
-    await db.commit()
+    )
 
     logger.info(
         "Fingerprint scan completed for user %s | ref=%s | avg_quality=%.1f | tier→%d",

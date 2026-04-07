@@ -13,8 +13,10 @@ Critical Rules Enforced:
 """
 from __future__ import annotations
 
-import base64
+import io
+import json
 import logging
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -22,30 +24,32 @@ from typing import Any
 import cloudinary
 import cloudinary.uploader
 import cloudinary.utils
+import google.generativeai as genai
 import httpx
+from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.deepseek import call_deepseek_vision
 from app.core.dependencies import calculate_and_save_tier
 from app.core.exceptions import AIServiceUnavailableError, EasyPayException
 from app.models.database import (
     BusinessDocument,
     BusinessProfile,
-    Notification,
     User,
 )
 from app.schemas.business import BusinessDocumentUploadRequest, BusinessRegisterRequest
+from app.services import notification_service
 
 logger = logging.getLogger(__name__)
 
-# ── Cloudinary client config ──────────────────────────────────────────────────
+# ── SDK configuration ────────────────────────────────────────────────────────
 cloudinary.config(
     cloud_name=settings.CLOUDINARY_CLOUD_NAME,
     api_key=settings.CLOUDINARY_API_KEY,
     api_secret=settings.CLOUDINARY_API_SECRET,
 )
+genai.configure(api_key=settings.GEMINI_API_KEY)
 
 # ── Supported document types (also exposed via GET /business/supported-documents) ─
 SUPPORTED_DOCUMENTS: list[str] = [
@@ -57,7 +61,7 @@ SUPPORTED_DOCUMENTS: list[str] = [
     "Memorandum of Association",
 ]
 
-# ── DeepSeek Vision prompt for business document review ──────────────────────
+# ── Gemini Vision prompt for business document review ────────────────────────
 _REVIEW_PROMPT = (
     "You are a financial compliance officer reviewing a business verification document. "
     "Analyze the provided image and return ONLY a valid JSON object with no additional text:\n"
@@ -69,7 +73,7 @@ _REVIEW_PROMPT = (
     "- rejection_reason: null when is_valid is true; brief human-readable reason when false"
 )
 
-# ── httpx timeout (mirrors deepseek.py Rule 5) ───────────────────────────────
+# ── httpx timeout (used only for Cloudinary signed URL download) ─────────────
 _TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=5.0)
 
 
@@ -82,12 +86,18 @@ def _sanitize_doc_type(document_type: str) -> str:
     return document_type.replace(" ", "_").lower()
 
 
-async def _download_cloudinary_image(public_id: str) -> str:
-    """
-    Generate a signed download URL for a private Cloudinary asset, download
-    the image with httpx, and return a base64-encoded string.
+def _strip_fences(text: str) -> str:
+    """Strip Markdown code fences Gemini may wrap around JSON. Point 6."""
+    text = re.sub(r"```(?:json)?\s*", "", text)
+    text = text.replace("```", "")
+    return text.strip()
 
-    Used by submit_for_ai_review to feed images to DeepSeek Vision.
+
+async def _download_cloudinary_image_bytes(public_id: str) -> bytes:
+    """
+    Generate a signed download URL for a private Cloudinary asset and
+    download the raw image bytes with httpx.
+    Used by submit_for_ai_review to feed images to Gemini Vision.
     """
     signed_url, _ = cloudinary.utils.cloudinary_url(
         public_id,
@@ -99,24 +109,35 @@ async def _download_cloudinary_image(public_id: str) -> str:
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
         response = await client.get(signed_url)
         response.raise_for_status()
-    return base64.b64encode(response.content).decode("utf-8")
+    return response.content
 
 
-def _insert_notification(
-    db: AsyncSession,
-    user_id,
-    title: str,
-    body: str,
-) -> None:
-    """Stub: insert a system Notification row. B13 wires the actual FCM push."""
-    notif = Notification(
-        user_id=user_id,
-        title=title,
-        body=body,
-        type="system",
-        data={},
-    )
-    db.add(notif)
+async def _call_gemini_vision(image_bytes: bytes, prompt: str) -> dict[str, Any]:
+    """
+    Run Gemini 2.5 Flash on a document image and return parsed JSON verdict.
+    Point 6: strip markdown fences before json.loads().
+    """
+    pil_image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    model = genai.GenerativeModel("gemini-2.5-flash")
+    try:
+        response = model.generate_content([prompt, pil_image])
+        raw_text: str = response.text
+    except Exception as exc:
+        logger.error("Gemini vision failed for business doc review: %s", exc)
+        raise AIServiceUnavailableError(
+            detail="Document AI review service is temporarily unavailable. Please try again.",
+            error_code="BUSINESS_AI_UNAVAILABLE",
+        ) from exc
+
+    cleaned = _strip_fences(raw_text)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        logger.error("Gemini returned non-JSON for business doc: %r", cleaned)
+        raise AIServiceUnavailableError(
+            detail="Could not parse AI document review response. Please try again.",
+            error_code="BUSINESS_AI_PARSE_ERROR",
+        ) from exc
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -333,7 +354,7 @@ async def submit_for_ai_review(
     for doc in documents:
         public_id = f"easypay/business/{user_id}/{_sanitize_doc_type(doc.document_type)}"
         try:
-            image_base64 = await _download_cloudinary_image(public_id)
+            image_bytes = await _download_cloudinary_image_bytes(public_id)
         except (httpx.HTTPError, Exception) as exc:
             logger.error(
                 "Failed to download Cloudinary document %s for user %s: %s",
@@ -344,13 +365,8 @@ async def submit_for_ai_review(
                 error_code="BUSINESS_DOC_UNAVAILABLE",
             ) from exc
 
-        try:
-            verdict: dict[str, Any] = await call_deepseek_vision(
-                image_base64, _REVIEW_PROMPT
-            )
-        except AIServiceUnavailableError:
-            # Re-raise so the route handler returns 503; no partial commit
-            raise
+        # Gemini 2.5 Flash vision review (raises AIServiceUnavailableError on failure)
+        verdict: dict[str, Any] = await _call_gemini_vision(image_bytes, _REVIEW_PROMPT)
 
         is_valid: bool = bool(verdict.get("is_valid", False))
         raw_confidence = verdict.get("confidence", 0.0)
@@ -386,13 +402,12 @@ async def submit_for_ai_review(
         profile.verification_status = "rejected"
         profile.rejection_reasons = rejection_reasons
         user.business_status = "rejected"
-        _insert_notification(
-            db,
-            user.id,
+        await notification_service.create_notification(
+            db, user.id,
             title="Business Verification Rejected",
             body=f"Your business verification was rejected. Reason(s): {'; '.join(rejection_reasons)}",
+            type="system",
         )
-        await db.commit()
         return {
             "verdict": "rejected",
             "message": "Business verification rejected due to invalid documents.",
@@ -406,13 +421,12 @@ async def submit_for_ai_review(
         profile.rejection_reasons = []
         user.business_status = "approved"
         await calculate_and_save_tier(db, user)  # → Tier 4 (Point 15)
-        _insert_notification(
-            db,
-            user.id,
+        await notification_service.create_notification(
+            db, user.id,
             title="Business Approved ✅",
             body="Congratulations! Your business has been verified. You are now Tier 4.",
+            type="system",
         )
-        await db.commit()
         return {
             "verdict": "approved",
             "message": "Business verification approved. You are now Tier 4.",
@@ -423,13 +437,12 @@ async def submit_for_ai_review(
     profile.verification_status = "under_review"
     profile.rejection_reasons = []
     user.business_status = "under_review"
-    _insert_notification(
-        db,
-        user.id,
+    await notification_service.create_notification(
+        db, user.id,
         title="Business Under Review",
         body="Your business documents are under manual review. We will notify you shortly.",
+        type="system",
     )
-    await db.commit()
     return {
         "verdict": "under_review",
         "message": "Your documents are under manual review. We will notify you within 24–48 hours.",
