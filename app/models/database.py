@@ -466,7 +466,9 @@ class BusinessProfile(Base):
         UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
     )
 
-    user: Mapped["User"] = relationship("User", back_populates="business_profile")
+    user: Mapped["User"] = relationship(
+        "User", foreign_keys=[user_id], back_populates="business_profile"
+    )
     documents: Mapped[list["BusinessDocument"]] = relationship(
         "BusinessDocument", back_populates="business"
     )
