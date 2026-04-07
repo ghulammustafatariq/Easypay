@@ -15,7 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dependencies import get_current_user, get_db
 from app.models.database import User
 from app.schemas.base import success_response
-from app.schemas.transactions import SendMoneyRequest, TransactionResponse
+from app.schemas.transactions import (
+    BiometricConfirmRequest,
+    PendingTransactionResponse,
+    SendMoneyRequest,
+    TransactionResponse,
+)
 from app.services import transaction_service
 
 router = APIRouter(prefix="/transactions", tags=["Transactions"])
@@ -54,6 +59,47 @@ async def send_money(
       - `SELF_TRANSFER_NOT_ALLOWED` (400)
     """
     tx = await transaction_service.send_money(db, current_user.id, data)
+
+    # Biometric pending path — amount >= PKR 1,000 returns a pending token
+    # instead of a completed Transaction object.
+    if isinstance(tx, dict) and tx.get("pending_tx_token"):
+        return success_response(
+            message="Biometric confirmation required.",
+            data=PendingTransactionResponse(**tx).model_dump(),
+        )
+
+    return success_response(
+        message="Transfer completed successfully.",
+        data=TransactionResponse.model_validate(tx).model_dump(),
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POST /transactions/confirm-biometric
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.post("/confirm-biometric", status_code=status.HTTP_200_OK, response_model=dict)
+async def confirm_biometric(
+    data: BiometricConfirmRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Confirm a pending biometric transaction using the token returned by /send.
+
+    The token is a short-lived JWT (5 min) containing the frozen transfer intent.
+    After successful biometric confirmation on the device, the mobile client
+    calls this endpoint to execute the actual transfer.
+
+    Possible error codes:
+      - `BIOMETRIC_TOKEN_EXPIRED` (401)
+      - `WALLET_INSUFFICIENT_BALANCE` (400)
+      - `WALLET_FROZEN` (403)
+      - `USER_NOT_FOUND` (404)
+    """
+    tx = await transaction_service.confirm_biometric_transaction(
+        db, current_user.id, data.pending_tx_token
+    )
     return success_response(
         message="Transfer completed successfully.",
         data=TransactionResponse.model_validate(tx).model_dump(),

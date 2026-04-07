@@ -24,6 +24,7 @@ from fastapi import HTTPException
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dependencies import TIER_DAILY_LIMITS
 from app.models.database import Transaction, Wallet
 
 logger = logging.getLogger("easypay")
@@ -138,4 +139,62 @@ async def check_and_reset_daily_limit(
             "Daily limit reset for wallet %s; next reset at %s",
             wallet.id,
             wallet.limit_reset_at,
+        )
+
+
+# ── B08 spec alias ────────────────────────────────────────────────────────────
+reset_daily_limit_if_needed = check_and_reset_daily_limit
+
+
+async def check_transaction_allowed(
+    wallet: Wallet,
+    amount: Decimal,
+    user_tier: int,
+) -> None:
+    """
+    Validate that a proposed transaction is allowed for this wallet and tier.
+
+    Checks (in order):
+      1. Wallet is not frozen.
+      2. Sufficient balance (balance >= amount).
+      3. Tier daily limit not exceeded (daily_spent + amount <= tier limit).
+
+    Raises:
+        WalletFrozenError          — wallet.is_frozen is True.
+        InsufficientBalanceError   — balance < amount.
+        DailyLimitExceededError    — would exceed tier daily limit.
+
+    Note: does NOT commit anything. Call reset_daily_limit_if_needed() first
+    so daily_spent reflects the current window.
+    """
+    from app.core.exceptions import (
+        DailyLimitExceededError,
+        InsufficientBalanceError,
+        WalletFrozenError,
+    )
+
+    if wallet.is_frozen:
+        raise WalletFrozenError()
+
+    if wallet.balance < amount:
+        raise InsufficientBalanceError(
+            detail=(
+                f"Wallet balance is PKR {wallet.balance:,.2f}. "
+                f"You need PKR {amount:,.2f}."
+            ),
+        )
+
+    allowed = TIER_DAILY_LIMITS.get(user_tier, Decimal("0.00"))
+    if allowed == Decimal("0.00"):
+        raise DailyLimitExceededError(
+            detail="Your account is not verified. Complete KYC to enable transfers.",
+            error_code="WALLET_TIER_NOT_VERIFIED",
+        )
+    if wallet.daily_spent + amount > allowed:
+        remaining = allowed - wallet.daily_spent
+        raise DailyLimitExceededError(
+            detail=(
+                f"This transfer would exceed your daily limit of PKR {allowed:,.2f}. "
+                f"You have PKR {remaining:,.2f} remaining today."
+            ),
         )
